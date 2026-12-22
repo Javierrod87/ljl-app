@@ -651,7 +651,7 @@
 <div id="toast"></div>
 
 <script>
-const APP_VERSION = '2.1.4';
+const APP_VERSION = '2.1.5';
 (function () {
   const key = 'ljl_app_version';
   const stored = localStorage.getItem(key);
@@ -1811,6 +1811,10 @@ async function openWODetail(id) {
   
   // Load attachments
   const { data: attachments } = await restFetch('work_order_attachments?select=*&work_order_id=eq.' + id);
+  // Other active WOs on the same unit (candidates to merge into this one)
+  const { data: mergeCands } = (w.equipment_id && !['completed','closed'].includes(w.status))
+    ? await restFetch('work_orders?select=id&equipment_id=eq.' + w.equipment_id + '&is_archived=eq.false&status=not.in.(completed,closed)&id=neq.' + id)
+    : { data: [] };
   const equip = w.equipment ? `${w.equipment.unit_number} — ${w.equipment.make || ''} ${w.equipment.model || ''}`.trim() : 'Unknown';
   const canEdit = currentEmployee && ['admin','manager','foreman','mechanic'].includes(currentEmployee.role);
   el.innerHTML = `
@@ -1833,7 +1837,7 @@ async function openWODetail(id) {
     ${attachments && attachments.length > 0 ? `<div class="card" style="margin-bottom:10px"><div class="card-header"><h2>Photos (${attachments.length})</h2></div><div class="card-body" style="display:flex;flex-wrap:wrap;gap:8px">${attachments.map(a => '<a href="'+a.file_url+'" target="_blank"><img src="'+a.file_url+'" style="width:80px;height:80px;object-fit:cover;border-radius:8px;border:1px solid var(--border)"></a>').join('')}</div></div>` : ''}
     <div class="card" style="margin-bottom:10px">
       <div class="card-header"><h2>Description</h2></div>
-      <div class="card-body"><p style="font-size:14px;line-height:1.6;color:var(--text)">${w.description}</p></div>
+      <div class="card-body"><p style="font-size:14px;line-height:1.6;color:var(--text);white-space:pre-wrap">${w.description}</p></div>
     </div>
     ${canEdit && !['completed','closed'].includes(w.status) ? `
     <div class="card" style="margin-bottom:10px">
@@ -1862,6 +1866,14 @@ async function openWODetail(id) {
       </div>
     </div>
     ` : ''}
+    ${canEdit && mergeCands && mergeCands.length > 0 && !['completed','closed'].includes(w.status) ? `
+    <div class="card" style="margin-bottom:10px">
+      <div class="card-body">
+        <p style="font-size:13px;color:var(--text-secondary);margin-bottom:10px">${mergeCands.length} other active work order${mergeCands.length > 1 ? 's' : ''} on this unit. Combine them into this one so everything gets completed under a single work order.</p>
+        <button class="btn btn-secondary" style="width:100%" onclick="openMergeModal('${w.id}')">Merge Work Orders…</button>
+      </div>
+    </div>
+    ` : ''}
     ${['completed','closed'].includes(w.status) && (w.resolution_notes || w.labor_hours || w.parts_cost) ? `
     <div class="card" style="margin-bottom:10px">
       <div class="card-header"><h2>Mechanic Notes</h2></div>
@@ -1869,7 +1881,7 @@ async function openWODetail(id) {
         ${w.resolution_notes ? `<p style="font-size:14px;line-height:1.6;color:var(--text);margin-bottom:10px">${w.resolution_notes}</p>` : ''}
         ${(w.labor_hours || w.parts_cost) ? `<div class="info-list">
           ${w.labor_hours ? `<div class="info-row"><span class="info-label">Labor hours</span><span class="info-value">${w.labor_hours} hrs</span></div>` : ''}
-          ${w.parts_cost ? `<div class="info-row"><span class="info-label">Parts cost</span><span class="info-value">${parseFloat(w.parts_cost).toFixed(2)}</span></div>` : ''}
+          ${w.parts_cost ? `<div class="info-row"><span class="info-label">Parts cost</span><span class="info-value">$${parseFloat(w.parts_cost).toFixed(2)}</span></div>` : ''}
         </div>` : ''}
       </div>
     </div>
@@ -1939,8 +1951,9 @@ async function saveWONotes(id) {
   const labor = document.getElementById('wo-labor')?.value || null;
   const parts = document.getElementById('wo-parts-cost')?.value || null;
   const { error } = await restUpdate('work_orders', { resolution_notes: notes, labor_hours: labor ? parseFloat(labor) : null, parts_cost: parts ? parseFloat(parts) : null, updated_at: new Date().toISOString() }, 'id=eq.' + id);
-  if (error) { showToast('Error saving notes'); return; }
+  if (error) { showToast('Error saving notes'); return false; }
   showToast('Notes saved!');
+  return true;
 }
 
 async function completeWO(id) {
@@ -1967,6 +1980,111 @@ async function closeWO(id) {
   await restInsert('work_order_status_history', { work_order_id: id, from_status: 'completed', to_status: 'closed', changed_by_id: currentEmployee?.id });
   showToast('Work order closed and archived');
   showScreen('workorders');
+}
+
+// =====================
+// MERGE WORK ORDERS
+// =====================
+const WO_PRI_RANK = { low: 0, normal: 1, high: 2, critical: 3 };
+function _escWO(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+async function openMergeModal(primaryId) {
+  // Save anything typed in the notes fields first so the merge does not lose it
+  if (document.getElementById('wo-resolution') && !(await saveWONotes(primaryId))) return;
+  const { data: p } = await restFetchOne('work_orders?select=id,work_order_number,equipment_id&id=eq.' + primaryId);
+  if (!p || !p.equipment_id) { showToast('Cannot merge: no equipment on this work order'); return; }
+  const { data: others } = await restFetch('work_orders?select=id,work_order_number,description,priority,status,created_at&equipment_id=eq.' + p.equipment_id + '&is_archived=eq.false&status=not.in.(completed,closed)&id=neq.' + primaryId + '&order=created_at.asc');
+  if (!others || others.length === 0) { showToast('No other active work orders on this unit'); return; }
+  const pNum = p.work_order_number || 'this work order';
+  const preselect = others.length === 1;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal">
+    <div class="modal-handle"></div>
+    <h2>Merge Work Orders</h2>
+    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px">Select the work orders to fold into <strong>${_escWO(pNum)}</strong>:</p>
+    ${others.map(o => `<label style="display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;cursor:pointer">
+      <input type="checkbox" class="merge-cb" value="${o.id}" ${preselect ? 'checked' : ''} style="margin-top:3px;width:18px;height:18px;flex-shrink:0">
+      <div style="min-width:0">
+        <div style="font-size:13px;font-weight:700;color:var(--text)">${_escWO(o.work_order_number || 'Work order')} · ${formatStatus(o.status)} · ${formatDate(o.created_at)}</div>
+        <div style="font-size:13px;color:var(--text-secondary);margin-top:2px;white-space:pre-wrap">${_escWO(o.description)}</div>
+      </div>
+    </label>`).join('')}
+    <p style="font-size:12px;color:var(--text-secondary);margin:10px 0 14px">Descriptions, notes, photos, labor hours and parts cost are combined into ${_escWO(pNum)}. The selected work orders are then closed and marked as merged.</p>
+    <button class="btn" onclick="confirmMergeWO('${primaryId}', this)">Merge into ${_escWO(pNum)}</button>
+    <button class="btn btn-secondary" style="margin-top:8px" onclick="this.closest('.modal-overlay').remove()">Cancel</button>
+  </div>`;
+  document.body.appendChild(overlay);
+}
+
+async function confirmMergeWO(primaryId, btn) {
+  const ids = [...document.querySelectorAll('.merge-cb:checked')].map(c => c.value);
+  if (ids.length === 0) { showToast('Select at least one work order to merge'); return; }
+  const origLabel = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Merging…';
+  const reset = () => { btn.disabled = false; btn.textContent = origLabel; };
+
+  const { data: p } = await restFetchOne('work_orders?select=*&id=eq.' + primaryId);
+  const { data: secs } = await restFetch('work_orders?select=*&id=in.(' + ids.join(',') + ')&order=created_at.asc');
+  if (!p || !secs || secs.length !== ids.length) { showToast('Could not load work orders. Try again.'); reset(); return; }
+  if (secs.some(s => s.equipment_id !== p.equipment_id || s.is_archived || ['completed','closed'].includes(s.status))) {
+    showToast('One of those work orders changed. Close this and try again.'); reset(); return;
+  }
+
+  const pNum = p.work_order_number || 'the merged work order';
+  const now = new Date().toISOString();
+  const numOf = s => s.work_order_number || 'WO';
+
+  // Combined description
+  let desc = (p.description || '').trim();
+  secs.forEach(s => { desc += '\n\n+ ' + numOf(s) + ': ' + (s.description || '').trim(); });
+
+  // Highest priority, earliest due date
+  let pri = p.priority || 'normal';
+  secs.forEach(s => { if ((WO_PRI_RANK[s.priority] ?? 1) > (WO_PRI_RANK[pri] ?? 1)) pri = s.priority; });
+  const dues = [p.due_date, ...secs.map(s => s.due_date)].filter(Boolean).sort();
+
+  // Combined notes, labor, parts
+  const noteParts = [];
+  if (p.resolution_notes && p.resolution_notes.trim()) noteParts.push(p.resolution_notes.trim());
+  secs.forEach(s => { if (s.resolution_notes && s.resolution_notes.trim()) noteParts.push('[' + numOf(s) + '] ' + s.resolution_notes.trim()); });
+  const all = [p, ...secs];
+  const laborVals = all.map(w => w.labor_hours).filter(v => v != null && v !== '');
+  const partsVals = all.map(w => w.parts_cost).filter(v => v != null && v !== '');
+  const labor = laborVals.length ? laborVals.reduce((a, v) => a + parseFloat(v), 0) : null;
+  const parts = partsVals.length ? partsVals.reduce((a, v) => a + parseFloat(v), 0) : null;
+
+  // 1) Move photos over
+  const { error: e2 } = await restUpdate('work_order_attachments', { work_order_id: primaryId }, 'work_order_id=in.(' + ids.join(',') + ')');
+  if (e2) { showToast('Nothing merged, photos failed to move: ' + e2.message); reset(); return; }
+
+  // 2) Update the surviving work order
+  const { error: e1 } = await restUpdate('work_orders', {
+    description: desc,
+    priority: pri,
+    due_date: dues.length ? dues[0] : null,
+    resolution_notes: noteParts.length ? noteParts.join('\n\n') : (p.resolution_notes || null),
+    labor_hours: labor,
+    parts_cost: parts,
+    updated_at: now
+  }, 'id=eq.' + primaryId);
+  if (e1) { showToast('Error merging: ' + e1.message); reset(); return; }
+
+  // 3) History entry on the surviving work order
+  await restInsert('work_order_status_history', { work_order_id: primaryId, from_status: p.status, to_status: p.status, changed_by_id: currentEmployee?.id, note: 'Merged ' + secs.map(numOf).join(', ') + ' into this work order' });
+
+  // 4) Close the merged work orders (zero their cost so it is not double counted)
+  let closeFailed = 0;
+  for (const s of secs) {
+    const { error: e4 } = await restUpdate('work_orders', { status: 'closed', closed_at: now, is_archived: true, resolution_notes: 'Merged into ' + pNum, labor_hours: null, parts_cost: null, updated_at: now }, 'id=eq.' + s.id);
+    if (e4) { closeFailed++; continue; }
+    await restInsert('work_order_status_history', { work_order_id: s.id, from_status: s.status, to_status: 'closed', changed_by_id: currentEmployee?.id, note: 'Merged into ' + pNum });
+  }
+
+  document.querySelector('.modal-overlay')?.remove();
+  showToast(closeFailed ? 'Merged, but ' + closeFailed + ' work order(s) did not close. Close them manually.' : 'Merged ' + secs.length + ' work order' + (secs.length > 1 ? 's' : '') + ' into ' + pNum);
+  loadWorkOrders();
+  openWODetail(primaryId);
 }
 
 async function submitWorkOrder() {
@@ -2105,7 +2223,7 @@ async function openEquipDetail(id) {
   el.innerHTML = '<div class="loading">Loading…</div>';
   const { data: e } = await restFetchOne('equipment?select=*,equipment_types(name)&id=eq.' + id);
   const { data: schedules } = await restFetch('maintenance_schedules?select=*,hrs_per_day,days_per_week&equipment_id=eq.' + id + '&is_active=eq.true&order=service_type');
-  const { data: wos } = await restFetch('work_orders?select=*,submitted_by:employees!work_orders_submitted_by_id_fkey(name),assigned_to:employees!work_orders_assigned_to_id_fkey(name)&equipment_id=eq.' + id + '&is_archived=eq.true&order=completed_at.desc&limit=10');
+  const { data: wos } = await restFetch('work_orders?select=*,submitted_by:employees!work_orders_submitted_by_id_fkey(name),assigned_to:employees!work_orders_assigned_to_id_fkey(name)&equipment_id=eq.' + id + '&is_archived=eq.true&order=completed_at.desc.nullslast&limit=10');
   const { data: maintEvents } = await restFetch('maintenance_events?select=*,performed_by:employees!maintenance_events_performed_by_id_fkey(name)&equipment_id=eq.' + id + '&order=performed_at.desc&limit=10');
   if (!e) { el.innerHTML = '<p>Equipment not found.</p>'; return; }
   const alerts = getEquipAlertStatus(e, schedules);
